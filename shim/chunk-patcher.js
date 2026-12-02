@@ -48,6 +48,92 @@ function applyRule(src, name, regex, replacer, applied, missed) {
   return src;
 }
 
+// Use the native half-width only where an OSM road follows the asphalt route.
+function matchRouteWidths(polylines, lookupRoad) {
+  function routeAt(x, z) {
+    const road = lookupRoad(x, z);
+    if (!road || road.w <= .5 || road.n.brunnel || road.n.isTurnback ||
+        (road.n.surfaceIndex ?? 0) !== 0 || !Number.isFinite(road.n.halfWidth) ||
+        road.n.halfWidth <= 0 || Math.hypot(x - road.p.x, z - road.p.z) >= 1.5) return null;
+    // The corridor lookup reuses its result objects, including the projected position.
+    const { na, nb, t } = road;
+    const hw = Number.isFinite(na?.halfWidth) && Number.isFinite(nb?.halfWidth) && Number.isFinite(t)
+      ? na.halfWidth + (nb.halfWidth - na.halfWidth) * t
+      : road.n.halfWidth;
+    return { x: road.p.x, z: road.p.z, hw };
+  }
+
+  return polylines.flatMap(polyline => {
+    const points = polyline.points;
+    if (polyline.subtype === 'rail' || polyline.surfaceIndex !== 0 || points.length < 2) return [polyline];
+    const runs = [];
+    let run;
+    const matched = new Set();
+    for (let i = 1; i < points.length; i++) {
+      const from = points[i - 1], to = points[i];
+      const dx = to.x - from.x, dz = to.z - from.z;
+      const length = Math.hypot(dx, dz);
+      if (length < .001) continue;
+      const steps = Math.ceil(length / 8);
+      const pointAt = fraction => ({ x: from.x + dx * fraction, z: from.z + dz * fraction });
+      for (let step = 0; step < steps; step++) {
+        const a = pointAt((step + .2) / steps), b = pointAt((step + .8) / steps);
+        const first = routeAt(a.x, a.z), last = routeAt(b.x, b.z);
+        let routeWidth;
+        if (first && last) {
+          const rx = last.x - first.x, rz = last.z - first.z;
+          const projected = Math.hypot(rx, rz);
+          if (projected >= .3 * length / steps &&
+              Math.abs(rx * dx + rz * dz) >= .9 * projected * length) {
+            routeWidth = routeAt((a.x + b.x) / 2, (a.z + b.z) / 2)?.hw;
+          }
+        }
+        const hw = routeWidth ?? polyline.hw;
+        if (!run || run.hw !== hw || matched.has(run) !== (routeWidth !== undefined)) {
+          run = { ...polyline, hw, _btRouteAligned: routeWidth !== undefined, points: [step === 0 ? from : pointAt(step / steps)] };
+          runs.push(run);
+          if (routeWidth !== undefined) matched.add(run);
+        }
+        if (step === steps - 1) run.points.push(to);
+        else run.points.push(pointAt((step + 1) / steps));
+      }
+    }
+    // The ride may begin just beyond an OSM junction. Carry its width over the
+    // short, straight end of the same approach, where there is no ride corridor.
+    function extendWidth(tail, neighbor, atStart) {
+      if (!tail || !neighbor || matched.has(tail) || !matched.has(neighbor)) return;
+      const path = tail.points;
+      const next = neighbor.points;
+      const join = atStart ? next[0] : next.at(-1);
+      const inner = atStart ? next[1] : next.at(-2);
+      const dx = atStart ? inner.x - join.x : join.x - inner.x;
+      const dz = atStart ? inner.z - join.z : join.z - inner.z;
+      const tangentLength = Math.hypot(dx, dz);
+      if (tangentLength < .001) return;
+      let length = 0;
+      for (let i = 1; i < path.length; i++) {
+        const sx = path[i].x - path[i - 1].x, sz = path[i].z - path[i - 1].z;
+        const segmentLength = Math.hypot(sx, sz);
+        if (sx * dx + sz * dz < .95 * segmentLength * tangentLength) return;
+        length += segmentLength;
+      }
+      if (length > 18) return;
+      neighbor.points = atStart
+        ? [...path.slice(0, -1), ...next]
+        : [...next, ...path.slice(1)];
+      runs.splice(atStart ? 0 : runs.length - 1, 1);
+    }
+    extendWidth(runs[0], runs[1], true);
+    extendWidth(runs.at(-1), runs.at(-2), false);
+    if (!matched.size) return [polyline];
+    for (let i = 0; i < runs.length; i++) {
+      if (i > 0) runs[i].jStart = true;
+      if (i < runs.length - 1) runs[i].jEnd = true;
+    }
+    return runs;
+  });
+}
+
 function patchTilePrepChunk(src, options = {}) {
   const skipAsphaltRouteRoad = Boolean(options && options.skipAsphaltRouteRoad);
   const applied = [];
@@ -233,6 +319,9 @@ function patchTilePrepChunk(src, options = {}) {
           `}` +
           `${eVar}.ambientRoadPolylines=_btPrepPt(${eVar}.ambientRoadPolylines);` +
           `_btPrepIt(${eVar}.ambientRoadPolylines);` +
+          (skipAsphaltRouteRoad
+            ? `${eVar}.ambientRoadPolylines=(${matchRouteWidths.toString()})(${eVar}.ambientRoadPolylines,_btPrepRt);`
+            : '') +
           `let _clipped=_btPrepClip(${eVar}.ambientRoadPolylines);` +
           `let _exp=${eVar}.expandedHeights,_expH=s+2*c,_pad=s+24;` +
           `let _rawY=(wx,wz)=>{` +
@@ -623,6 +712,9 @@ function patchMeshBuilderChunk(src, options = {}) {
             : `if(_mL&&_mL.w>.5&&!_mL.n.brunnel&&_mL.e<-.15&&Math.abs(${ly}-_mL.p.y)<2)${ly}=Math.min(${ly},_mL.p.y-.010);` +
               `if(_mR&&_mR.w>.5&&!_mR.n.brunnel&&_mR.e<-.15&&Math.abs(${ry}-_mR.p.y)<2)${ry}=Math.min(${ry},_mR.p.y-.010);`) +
           `}` +
+          (skipAsphaltRouteRoad
+            ? `if(_sp?._btRouteAligned){let _route=_btCorTl((${lx}+${rx})*.5,(${lz}+${rz})*.5).road;if(_route&&_route.w>.5&&_route.d<2&&!_route.n.brunnel&&!_route.n.isTurnback&&(_route.n.surfaceIndex??0)===0&&Math.abs((${ly}+${ry})*.5-_route.p.y)<2){${ly}=${ry}=_route.p.y}}`
+            : '') +
           `_ring.push({lx:${lx},ly:${ly},lz:${lz},rx:${rx},ry:${ry},rz:${rz},uvL:_uvL,uvR:_uvR,lT:${lTerY},rT:${rTerY},nx:-${fVar},nz:${dVar},off:Math.min(.22,${gHw})})` +
           `}` +
           `let _rows=[];` +
@@ -785,15 +877,16 @@ function patchMeshBuilderChunk(src, options = {}) {
       `_targets.push({ap:_ap,pts:_pts,qs:_qs,x0:_x0,z0:_z0,x1:_x1,z1:_z1})` +
       `}}` +
       `let _inTri=(_px,_pz,_ax,_az,_bx,_bz,_cx,_cz)=>{let _d1=(_px-_bx)*(_az-_bz)-(_ax-_bx)*(_pz-_bz),_d2=(_px-_cx)*(_bz-_cz)-(_bx-_cx)*(_pz-_cz),_d3=(_px-_ax)*(_cz-_az)-(_cx-_ax)*(_pz-_az);return !((_d1<0||_d2<0||_d3<0)&&(_d1>0||_d2>0||_d3>0))};` +
-      `let _inAmb=(_ex,_ez)=>{` +
+      `let _inAmb=(_ex,_ez,_replacement=false)=>{` +
       `for(let _tg of _targets){` +
+      `if(_replacement&&!_tg.ap._btRouteAligned)continue;` +
       `let _th=_tg.ap.hw-.22;if(_ex<_tg.x0-_th-1||_ex>_tg.x1+_th+1||_ez<_tg.z0-_th-1||_ez>_tg.z1+_th+1)continue;` +
       `for(let _q of _tg.qs)if(_inTri(_ex,_ez,_q[0],_q[1],_q[2],_q[3],_q[4],_q[5])||_inTri(_ex,_ez,_q[0],_q[1],_q[4],_q[5],_q[6],_q[7]))return !0;` +
       `let _pts=_tg.pts;` +
       `for(let _m=0;_m<_pts.length-1;_m++){` +
       `let _ax=_pts[_m].x,_az=_pts[_m].z,_bx=_pts[_m+1].x,_bz=_pts[_m+1].z,_sx=_bx-_ax,_sz=_bz-_az,_l2=_sx*_sx+_sz*_sz;if(_l2<1e-6)continue;` +
       `let _sl=Math.sqrt(_l2),_u=Math.max(0,Math.min(1,((_ex-_ax)*_sx+(_ez-_az)*_sz)/_l2));` +
-      `if((_m===0&&!_tg.ap.routeStart&&_u*_sl<.6)||(_m===_pts.length-2&&!_tg.ap.routeEnd&&_sl*(1-_u)<.6))continue;` +
+      `if(!_replacement&&((_m===0&&!_tg.ap.routeStart&&_u*_sl<.6)||(_m===_pts.length-2&&!_tg.ap.routeEnd&&_sl*(1-_u)<.6)))continue;` +
       `if(Math.hypot(_ex-(_ax+_sx*_u),_ez-(_az+_sz*_u))<_th)return !0` +
       `}}return !1};` +
       `let _maskAt=(_n0,_n1,_u)=>{` +
@@ -821,10 +914,11 @@ function patchMeshBuilderChunk(src, options = {}) {
       `for(let _k=0;_k<${nodesVar}.length-1;_k++){` +
       `let _n0=${nodesVar}[_k],_n1=${nodesVar}[_k+1],_s0=_cum[_k],_s1=_cum[_k+1],_sLen=_s1-_s0,_gap=_n0.brunnel>0||_n1.brunnel>0;` +
       (skipAsphaltRouteRoad
-        ? `let _skipSeg=!_gap&&!_n0.brunnel&&!_n1.brunnel&&!_n0.isTurnback&&!_n1.isTurnback&&(_n0.surfaceIndex??0)===${ktObj}.asphalt&&(_n1.surfaceIndex??0)===${ktObj}.asphalt;`
-        : `let _skipSeg=!1;`) +
+        ? `let _replace=!_gap&&!_n0.brunnel&&!_n1.brunnel&&!_n0.isTurnback&&!_n1.isTurnback&&(_n0.surfaceIndex??0)===${ktObj}.asphalt&&(_n1.surfaceIndex??0)===${ktObj}.asphalt;`
+        : `let _replace=!1;`) +
       `let _cuts=[_s0];` +
-      `if(!_gap&&!_skipSeg&&_targets.length&&!_n0.isTurnback&&!_n1.isTurnback&&_sLen>.05){` +
+      `if(_replace&&_sLen>.05){let _st=Math.ceil(_sLen/2);for(let _i=1;_i<_st;_i++)_cuts.push(_s0+_i*_sLen/_st)}` +
+      `if(!_gap&&!_replace&&_targets.length&&!_n0.isTurnback&&!_n1.isTurnback&&_sLen>.05){` +
       `let _mx=(_n0.p.x+_n1.p.x)*.5,_mz=(_n0.p.z+_n1.p.z)*.5,_pad=_sLen*.5+Math.max(_n0.halfWidth,_n1.halfWidth)+5,_near=!1;` +
       `for(let _tg of _targets)if(_tg.x1+_tg.ap.hw>=_mx-_pad&&_tg.x0-_tg.ap.hw<=_mx+_pad&&_tg.z1+_tg.ap.hw>=_mz-_pad&&_tg.z0-_tg.ap.hw<=_mz+_pad){_near=!0;break}` +
       `if(_near){` +
@@ -832,7 +926,10 @@ function patchMeshBuilderChunk(src, options = {}) {
       `for(let _i=1;_i<=_st;_i++){let _u=_i/_st,_nm=_maskAt(_n0,_n1,_u);if(_i<_st)_sc.add(_s0+_sLen*_u);if(_nm!==_pm){let _lo=_ps,_hi=_u;for(let _b=0;_b<5;_b++){let _md=(_lo+_hi)*.5;_maskAt(_n0,_n1,_md)===_pm?(_lo=_md):(_hi=_md)}let _tu=(_lo+_hi)*.5;for(let _v of[_s0+_sLen*_tu-.03,_s0+_sLen*_tu+.03])if(_v>_s0+.015&&_v<_s1-.015)_sc.add(_v)}_pm=_nm;_ps=_u}` +
       `let _fc=[];for(let _v of[..._sc].sort((a,b)=>a-b))if(!_fc.length||_v-_fc[_fc.length-1]>.015)_fc.push(_v);_cuts=_fc` +
       `}}` +
-      `for(let _c of _cuts){_emit(_n0,_n1,_sLen>1e-5?(_c-_s0)/_sLen:0,_c);_gaps.push(_gap||_skipSeg)}` +
+      `for(let _i=0;_i<_cuts.length;_i++){let _c=_cuts[_i],_u=_sLen>1e-5?(_c-_s0)/_sLen:0;_emit(_n0,_n1,_u,_c);` +
+      `let _covered=!1;if(_replace){let _mid=_sLen>1e-5?((_c+(_cuts[_i+1]??_s1))*.5-_s0)/_sLen:0;` +
+      `_covered=_inAmb(_n0.p.x+(_n1.p.x-_n0.p.x)*_mid,_n0.p.z+(_n1.p.z-_n0.p.z)*_mid,!0)}` +
+      `_gaps.push(_gap||_covered)}` +
       `}` +
       `_emit(${nodesVar}[${nodesVar}.length-1],${nodesVar}[${nodesVar}.length-1],0,_cum[_cum.length-1]);` +
       `for(let _fk of['fL','fR']){let _i=0;while(_i<_rRows.length){if(_rRows[_i][_fk]>0){let _j=_i;while(_j+1<_rRows.length&&_rRows[_j+1][_fk]>0)_j++;if(_i>0&&_j<_rRows.length-1&&_rRows[_i-1][_fk]<=-1e4&&_rRows[_j+1][_fk]<=-1e4&&_rRows[_j].s-_rRows[_i].s<1.8){for(let _t=_i;_t<=_j;_t++)_rRows[_t][_fk]=-1e5}_i=_j+1}else _i++}}` +
