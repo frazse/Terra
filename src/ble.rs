@@ -251,6 +251,58 @@ fn chooser_matches(props: &DiscoveredProps, filters: &[Filter], excl: &[Filter],
     filters.iter().any(|f| f.matches(props))
 }
 
+/// Generic Bluetooth SIG services (`0x1800` Generic Access, `0x1801` Generic Attribute,
+/// `0x180a` Device Information, `0x180f` Battery Service) that Biketerra includes in its
+/// master UUID list for post-connect metadata reads, but which are advertised/cached by
+/// non-workout devices (Windows PCs, phones, headsets, etc.).
+fn is_generic_service_uuid(u: &str) -> bool {
+    let c = u.trim().to_ascii_lowercase();
+    let short = if c.len() == 4 {
+        c.as_str()
+    } else if c.len() == 36
+        && c.starts_with("0000")
+        && c.ends_with("-0000-1000-8000-00805f9b34fb")
+    {
+        &c[4..8]
+    } else {
+        return false;
+    };
+    matches!(short, "1800" | "1801" | "180a" | "180f")
+}
+
+/// Builds discovery filters from Biketerra's `filterUuids`, dropping generic SIG auxiliary
+/// services (`1800`/`1801`/`180a`/`180f`) whenever at least one workout/vendor UUID is present.
+fn scan_filters_from_uuids(filter_uuids: &[String]) -> Vec<Filter> {
+    let mut non_generic: Vec<&String> = filter_uuids
+        .iter()
+        .filter(|u| !is_generic_service_uuid(u))
+        .collect();
+    if non_generic.is_empty() {
+        non_generic = filter_uuids.iter().collect();
+    }
+    non_generic
+        .into_iter()
+        .map(|u| Filter { services: Some(vec![u.clone()]), name: None, name_prefix: None })
+        .collect()
+}
+
+/// Drops pure-generic-service filters (`1800`/`1801`/`180a`/`180f` with no name constraint)
+/// when the caller also supplied non-generic workout/vendor filters.
+fn filter_out_generic_only(filters: &[Filter]) -> Vec<Filter> {
+    let is_pure_generic = |f: &Filter| -> bool {
+        f.name.is_none()
+            && f.name_prefix.is_none()
+            && f.services
+                .as_ref()
+                .map_or(false, |svcs| !svcs.is_empty() && svcs.iter().all(|u| is_generic_service_uuid(u)))
+    };
+    if filters.iter().any(|f| !is_pure_generic(f)) {
+        filters.iter().filter(|f| !is_pure_generic(f)).cloned().collect()
+    } else {
+        filters.to_vec()
+    }
+}
+
 /// Lower = more important (trainers first, HR last), used to order auto-picks.
 fn rank(props: &DiscoveredProps) -> u8 {
     let has = |s: &str| props.services.contains(&Uuid::parse_str(s).unwrap());
@@ -1270,10 +1322,7 @@ impl Broker {
         let connecting = self.connecting.lock().await.clone();
         let released = self.released.lock().await.clone();
         let excluded_names = self.app.as_ref().map(crate::addons::bt_exclude_names).unwrap_or_default();
-        let filters: Vec<Filter> = filter_uuids
-            .into_iter()
-            .map(|u| Filter { services: Some(vec![u]), name: None, name_prefix: None })
-            .collect();
+        let filters = scan_filters_from_uuids(&filter_uuids);
         let mut by_id: HashMap<String, Peripheral> = self.peripherals.lock().await.clone();
         if let Ok(list) = self.adapter.peripherals().await {
             for p in list {
@@ -1503,6 +1552,7 @@ impl Broker {
                 None => return vec![],
             }
         };
+        let eff_filters = filter_out_generic_only(&filters);
         let known = self.known.lock().await.clone();
         let released = self.released.lock().await.clone();
         let mut out = vec![];
@@ -1512,7 +1562,7 @@ impl Broker {
                 continue;
             }
             let d_props = props_from_peripheral(&p, &props);
-            if !chooser_matches(&d_props, &filters, &excl, all) {
+            if !chooser_matches(&d_props, &eff_filters, &excl, all) {
                 continue;
             }
             let id = p.id().to_string();
@@ -2505,13 +2555,14 @@ impl Broker {
                 None => return vec![],
             }
         };
+        let eff_filters = filter_out_generic_only(&filters);
         let known = self.known.lock().await.clone();
         let released = self.released.lock().await.clone();
         let mut out = vec![];
         let disc = self.discovered_devices();
         alog(&format!("candidates: discovered_count={}", disc.len()));
         for props in disc {
-            let w = chooser_matches(&props, &filters, &excl, all);
+            let w = chooser_matches(&props, &eff_filters, &excl, all);
             alog(&format!("device id={} name={:?} chooser_match={}", props.id, props.name, w));
             if !w {
                 continue;
@@ -2572,10 +2623,7 @@ impl Broker {
         let connecting = self.connecting.lock().await.clone();
         let released = self.released.lock().await.clone();
         let excluded_names = crate::addons::bt_exclude_names(&self.app);
-        let filters: Vec<Filter> = filter_uuids
-            .into_iter()
-            .map(|u| Filter { services: Some(vec![u]), name: None, name_prefix: None })
-            .collect();
+        let filters = scan_filters_from_uuids(&filter_uuids);
 
         let mut seen = HashSet::new();
         let mut items = self.discovered_devices();
@@ -3137,5 +3185,35 @@ mod tests {
         assert_eq!(ftms_cp(&[0x05, 0xFA, 0x00]).as_deref(), Some("SetTargetPower 250 W"));
         assert_eq!(ftms_cp(&[0x80, 0x05, 0x01]).as_deref(), Some("Response to 0x05: success"));
         assert_eq!(ftms_cp(&[]), None);
+    }
+
+    #[test]
+    fn generic_services_do_not_leak_pcs_or_unnamed_devices() {
+        let biketerra_uuids = vec![
+            "00001826-0000-1000-8000-00805f9b34fb".to_string(),
+            "0000180d-0000-1000-8000-00805f9b34fb".to_string(),
+            "0000180a-0000-1000-8000-00805f9b34fb".to_string(),
+            "0000180f-0000-1000-8000-00805f9b34fb".to_string(),
+        ];
+        let filters = scan_filters_from_uuids(&biketerra_uuids);
+
+        let trainer = props(Some("KICKR CORE 8315"), &["00001826-0000-1000-8000-00805f9b34fb"]);
+        let pc = props(
+            Some("DESKTOP-3FQU8LE"),
+            &["0000180a-0000-1000-8000-00805f9b34fb", "3e1d50cd-7e3e-427d-8e1c-b78aa87fe624"],
+        );
+        let unknown = props(
+            None,
+            &["0000180a-0000-1000-8000-00805f9b34fb", "3e1d50cd-7e3e-427d-8e1c-b78aa87fe624"],
+        );
+
+        assert!(chooser_matches(&trainer, &filters, &[], false));
+        assert!(!chooser_matches(&pc, &filters, &[], false));
+        assert!(!chooser_matches(&unknown, &filters, &[], false));
+
+        // Explicit generic-only filter request still works when no workout UUIDs are present.
+        let bat_only = scan_filters_from_uuids(&["0000180f-0000-1000-8000-00805f9b34fb".to_string()]);
+        let bat_dev = props(Some("Battery Tag"), &["0000180f-0000-1000-8000-00805f9b34fb"]);
+        assert!(chooser_matches(&bat_dev, &bat_only, &[], false));
     }
 }
