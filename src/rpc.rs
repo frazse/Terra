@@ -143,6 +143,24 @@ async fn dispatch_rpc_command(
             Ok(json!(null))
         }
 
+        "addon_osm_cache_get" => {
+            let store: State<'_, crate::osm_cache::OsmCacheStore> = app.state();
+            let kind = args_val.get("kind").and_then(|v| v.as_str()).ok_or("missing kind")?.to_string();
+            let id = args_val.get("id").and_then(|v| v.as_str()).ok_or("missing id")?.to_string();
+            let res = crate::osm_cache::addon_osm_cache_get(store, kind, id).await?;
+            serde_json::to_value(res).map_err(|e| e.to_string())
+        }
+
+        "addon_osm_cache_put_area" => {
+            let store: State<'_, crate::osm_cache::OsmCacheStore> = app.state();
+            let kind = args_val.get("kind").and_then(|v| v.as_str()).ok_or("missing kind")?.to_string();
+            let id = args_val.get("id").and_then(|v| v.as_str()).ok_or("missing id")?.to_string();
+            let area_val = args_val.get("area").cloned().ok_or("missing area")?;
+            let area = serde_json::from_value(area_val).map_err(|e| e.to_string())?;
+            let res = crate::osm_cache::addon_osm_cache_put_area(store, kind, id, area).await?;
+            serde_json::to_value(res).map_err(|e| e.to_string())
+        }
+
         "addon_settings_get" => {
             let store: State<'_, crate::addons::AddonStore> = app.state();
             let id = args_val.get("id").and_then(|v| v.as_str()).ok_or("missing id")?.to_string();

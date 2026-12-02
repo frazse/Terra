@@ -34,6 +34,8 @@
     "allow-addon-storage-get",
     "allow-addon-storage-set",
     "allow-addon-storage-remove",
+    "allow-addon-osm-cache-get",
+    "allow-addon-osm-cache-put-area",
     "allow-addons-list",
     "allow-addons-set-enabled",
     "allow-addons-catalog",

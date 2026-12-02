@@ -30,6 +30,7 @@
   };
 
   const fail = (id, e) => core.log('addon', `${id} error: ${e && e.stack ? e.stack : e}`);
+  const normalizeCacheId = (id) => (typeof id === 'number' && Number.isFinite(id) ? String(id) : id);
 
   function makeTerra(meta, state) {
     const cleanup = (fn) => { state.cleanups.push(fn); return fn; };
@@ -62,6 +63,13 @@
         },
         set: (key, value) => core.call('addon_storage_set', { id: meta.id, key, value }),
         remove: (key) => core.call('addon_storage_remove', { id: meta.id, key }),
+      },
+      // Persistent per-route / per-event Overpass cache in
+      // <Terra storage dir>/addon-data/osm-road-cache/{route,event}-<id>.json.gz.
+      // Expiration and network retry policy stay in the addon.
+      osmCache: {
+        get: (kind, id) => core.call('addon_osm_cache_get', { kind, id: normalizeCacheId(id) }),
+        putArea: (kind, id, area) => core.call('addon_osm_cache_put_area', { kind, id: normalizeCacheId(id), area }),
       },
       // Settings declared in the manifest and edited in the cog menu. Password settings are write-only:
       // the page can't read them back (use {{setting:KEY}} placeholders in terra.http requests instead).

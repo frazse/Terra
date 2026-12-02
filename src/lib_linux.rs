@@ -8,6 +8,7 @@ pub fn run() {
     // Initialize addon store
     let data_dir = crate::ble::get_terra_storage_dir();
     app.manage(crate::addons::AddonStore::new(data_dir.join("addon-data")));
+    app.manage(crate::osm_cache::OsmCacheStore::new(data_dir.join("addon-data").join("osm-road-cache")));
 
     // Initialize ride broadcast data (relayed from the page at ~2Hz)
     app.manage(crate::ride::Ride::new());

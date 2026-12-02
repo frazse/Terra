@@ -41,6 +41,8 @@ pub fn run() {
             crate::addons::addon_storage_get,
             crate::addons::addon_storage_set,
             crate::addons::addon_storage_remove,
+            crate::osm_cache::addon_osm_cache_get,
+            crate::osm_cache::addon_osm_cache_put_area,
             crate::addons::addons_list,
             crate::addons::addons_set_enabled,
             crate::addons::addons_catalog,
@@ -100,6 +102,7 @@ pub fn run() {
             // Initialize addon store
             let data = crate::ble::get_terra_storage_dir(&handle);
             handle.manage(crate::addons::AddonStore::new(data.join("addon-data")));
+            handle.manage(crate::osm_cache::OsmCacheStore::new(data.join("addon-data").join("osm-road-cache")));
 
             // TCP connection registry (terra.tcp)
             handle.manage(crate::addons::TcpRegistry::new());

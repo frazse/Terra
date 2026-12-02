@@ -46,6 +46,8 @@ When updating an addon in `Terra-Addons`, bump `manifest.json`'s `version` and a
 | `terra.onNavigate(fn)` | called with the new URL on SPA navigation |
 | `terra.waitFor(selector, {timeout, root})` | Promise of the element once it exists |
 | `terra.storage.get(k, default) / set(k, v) / remove(k)` | async, JSON values, persisted by Rust per addon |
+| `terra.osmCache.get(kind, id)` | async, read `<Terra storage dir>/addon-data/osm-road-cache/<kind>-<id>.json.gz` (`kind` is `'route' \| 'event'`); resolves to `null` if missing |
+| `terra.osmCache.putArea(kind, id, area)` | async, atomically merge/replace one geographic area inside `<kind>-<id>.json.gz` (concurrent-safe) |
 | `terra.bus.on(topic, cb) / emit(topic, data)` | in-page event bus shared by all addons |
 | `terra.ble.onNotify(cb)` | `{deviceId, name, characteristic, value: DataView}` for every notification the page subscribed to |
 | `terra.ble.onPaired / onConnect / onDisconnect(cb)` | device lifecycle events |
@@ -84,6 +86,24 @@ frames. Frame shape:
       "riders":  [{ id, name, power, wkg, speed, cadence, heartRate, gap, lapCount }, ...],
       "timestamp": 1776951073587
     }
+
+## OSM road cache
+Terra provides a dedicated persistent cache for OpenStreetMap / Overpass payloads outside per-addon `terra.storage`, stored as one JSON file per route or event in `<Terra storage dir>/addon-data/osm-road-cache/`:
+
+- `route-<id>.json.gz`
+- `event-<id>.json.gz`
+
+Existing plain JSON files migrate on the next cache read or write. The backend decompresses cache data before returning it to the addon.
+
+`kind` must be `'route'` or `'event'`, and `id` must be 1–64 characters from `[A-Za-z0-9_-]` (finite JS numbers are converted to strings).
+
+- `await terra.osmCache.get(kind, id)` → resolves to `null` if the file does not exist yet (never throws for a missing cache), or `{ version, kind, id, updatedAt, areas }`:
+  - `areas`: array of `{ key, center?, radiusM?, bounds?, fetchedAt, data }` where `fetchedAt` / `updatedAt` are epoch milliseconds.
+- `await terra.osmCache.putArea(kind, id, area)` → atomically updates/inserts the entry matching `area.key` (serializing concurrent writes per `(kind, id)` via async lock + temp-file rename):
+  - `area`: `{ key, center?: { lat, lng }, radiusM?, bounds?: { south, west, north, east }, fetchedAt?, data }` (`fetchedAt` defaults to `Date.now()` on the backend; `data` must be a JSON object; requires either `center + radiusM` or `bounds`).
+  - resolves to `{ kind, id, key, fetchedAt, updatedAt, areaCount }`.
+
+Expiration, coverage matching, offline/stale fallback, and retry policy are left to the addon. Invalid arguments, path traversal attempts, or corrupt cache JSON reject the returned Promise with an error message.
 
 ## Drawing into the game scene (advanced)
 

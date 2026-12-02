@@ -34,6 +34,8 @@ fn main() {
                 "addon_storage_get",
                 "addon_storage_set",
                 "addon_storage_remove",
+                "addon_osm_cache_get",
+                "addon_osm_cache_put_area",
                 "addons_list",
                 "addons_set_enabled",
                 "addons_catalog",
