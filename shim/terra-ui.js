@@ -166,6 +166,7 @@
 .terra-fg-range { flex: 1; accent-color: #ff6b57; cursor: pointer; }
 .terra-fg-val { min-width: 40px; text-align: right; font-variant-numeric: tabular-nums; font-weight: 600; color: #eee; font-size: 12px; }
 .terra-fg-check { display: flex; align-items: center; gap: 8px; font-size: 12px; color: #ddd; cursor: pointer; }
+.terra-field label.terra-fg-check { display: flex; margin-bottom: 0; color: #ddd; }
 .terra-fg-check input { width: auto; accent-color: #ff6b57; cursor: pointer; }
 .terra-fg-restart { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 10px; border-radius: 7px; background: #2d1e14; border: 1px solid #6b4423; color: #fbd38d; font-size: 12px; }
 .terra-fg-warn { color: #f6ad55; font-size: 11px; }
@@ -1129,6 +1130,17 @@ canvas, svg, .leaflet-container, [class*="map"], [class*="elevation"] {
           fgSummaryBadge)),
       fgBody);
 
+    // Enhanced Roads & Intersections section (Desktop Electron only; shown if host supports roads_get)
+    const roadsSummaryBadge = h('span', { class: 'terra-ver' }, '');
+    const roadsBody = h('div', { class: 'terra-fg-body' });
+    const roadsBox = h('details', { class: 'terra-ble terra-roads', hidden: '' },
+      h('summary', {},
+        h('span', { class: 'terra-panel-title' },
+          h('span', { class: 'terra-caret', 'aria-hidden': 'true' }, '\u25b8'),
+          h('span', { class: 'terra-panel-label' }, 'Enhanced Roads (Experimental)'),
+          roadsSummaryBadge)),
+      roadsBody);
+
     // Picture-in-Picture section (Android only)
     const pipSummaryBadge = h('span', { class: 'terra-ver' }, '');
     const pipBody = h('div', { class: 'terra-fg-body' });
@@ -1151,14 +1163,26 @@ canvas, svg, .leaflet-container, [class*="map"], [class*="elevation"] {
           ddSummaryBadge)),
       ddSection);
 
-    const panelsBox = h('div', { class: 'terra-panels' }, bleBox, fgBox, pipBox, ddBox);
+    const panelsBox = h('div', { class: 'terra-panels' }, bleBox, fgBox, roadsBox, pipBox, ddBox);
     const mainBox = h('div', { class: 'terra-main' }, addonsBox, panelsBox);
 
     foot = h('div', { class: 'terra-foot' },
       h('div', { class: 'terra-foot-dirs' }),
       h('div', { class: 'terra-foot-bottom' },
         h('div', { class: 'terra-foot-ver' }, 'Terra'),
-        h('button', { class: 'terra-btn', type: 'button', onclick: () => location.reload() }, 'Reload page')
+        h('button', {
+          class: 'terra-btn',
+          type: 'button',
+          onclick: async () => {
+            if (!navigator.userAgent.includes('Android')) {
+              try {
+                await core.call('roads_reload', {});
+                return;
+              } catch {}
+            }
+            location.reload();
+          }
+        }, 'Reload page')
       )
     );
 
@@ -1359,6 +1383,99 @@ canvas, svg, .leaflet-container, [class*="map"], [class*="elevation"] {
           if (st && st.restartRequired) fgBox.open = true;
         } catch {
           /* Non-Electron hosts (Tauri / Android) do not implement framegen_get */
+        }
+      })();
+
+      // Populate Enhanced Roads & Intersections panel on Desktop Electron
+      (async () => {
+        const renderRoads = (st) => {
+          if (!st || !st.supported) return;
+          roadsBox.hidden = false;
+          const cfg = st.config || { enabled: false, skipAsphaltRouteRoad: false };
+          const applied = st.applied || { enabled: false, skipAsphaltRouteRoad: false };
+
+          const summaryParts = [cfg.enabled ? (cfg.skipAsphaltRouteRoad ? 'On \u00b7 Uniform route' : 'On') : 'Off'];
+          if (st.reloadRequired) summaryParts.push('reload required');
+          roadsSummaryBadge.textContent = summaryParts.join(' \u00b7 ');
+
+          const saveFeedback = h('span', { class: 'terra-status terra-roads-saved' });
+          const saveRoads = async (patch) => {
+            try {
+              const next = await core.call('roads_set', patch);
+              renderRoads(next);
+              const fb = roadsBody.querySelector('.terra-roads-saved');
+              if (fb) {
+                fb.textContent = 'saved';
+                setTimeout(() => { fb.textContent = ''; }, 2000);
+              }
+            } catch (e) {
+              showBanner('Road settings save failed: ' + e, 'err');
+            }
+          };
+
+          const enabledChk = h('input', { type: 'checkbox' });
+          enabledChk.checked = !!cfg.enabled;
+          enabledChk.disabled = !!st.envDisabled;
+          enabledChk.addEventListener('change', () => saveRoads({ enabled: enabledChk.checked }));
+
+          const skipRouteChk = h('input', { type: 'checkbox' });
+          skipRouteChk.checked = !!cfg.skipAsphaltRouteRoad;
+          skipRouteChk.disabled = !!st.envDisabled;
+          skipRouteChk.addEventListener('change', () => saveRoads({ skipAsphaltRouteRoad: skipRouteChk.checked }));
+
+          const reloadBtn = h('button', { class: 'terra-btn-primary terra-btn-sm', type: 'button' }, 'Reload page');
+          reloadBtn.addEventListener('click', async () => {
+            reloadBtn.disabled = true;
+            reloadBtn.textContent = 'Reloading\u2026';
+            try {
+              closeModal();
+              await core.call('roads_reload', {});
+            } catch (e) {
+              showBanner('Reload failed: ' + e, 'err');
+              reloadBtn.disabled = false;
+              reloadBtn.textContent = 'Reload page';
+            }
+          });
+
+          const statusText = st.envDisabled
+            ? 'Disabled via TERRA_NO_CHUNK_PATCH=1'
+            : applied.enabled
+              ? (applied.skipAsphaltRouteRoad
+                  ? 'Active this session (uniform route asphalt)'
+                  : 'Active this session')
+              : 'Inactive this session';
+
+          roadsBody.replaceChildren(
+            h('div', { class: 'terra-fg-status' },
+              h('span', { class: 'terra-dot' + (!st.envDisabled && applied.enabled ? ' on' : '') }),
+              h('span', {}, statusText),
+              saveFeedback),
+            st.reloadRequired
+              ? h('div', { class: 'terra-fg-restart' },
+                  h('span', {}, 'Reload Biketerra (clears chunk cache) to apply road changes.'),
+                  reloadBtn)
+              : '',
+            h('div', { class: 'terra-field', style: 'margin-top:0' },
+              h('label', { class: 'terra-fg-check' },
+                enabledChk,
+                h('span', {}, 'Enable enhanced ambient roads & intersections')),
+              h('div', { class: 'terra-help' },
+                'Desktop-only for now \u2014 uses significantly more CPU & RAM during terrain loading. Improves road widths, junction geometry, sidewalks, lane markings, streetlights, and intersection grading.')),
+            h('div', { class: 'terra-field', style: 'margin-top:0' },
+              h('label', { class: 'terra-fg-check' },
+                skipRouteChk,
+                h('span', {}, 'Use OSM ambient asphalt for main route (uniform intersections)')),
+              h('div', { class: 'terra-help' },
+                'Applies when Enhanced ambient roads is enabled. Skips Biketerra\u2019s ground-level asphalt route mesh so OSM roads flow uniformly across intersections (bridges, tunnels, turnbacks, and non-asphalt surfaces stay intact).'))
+          );
+        };
+
+        try {
+          const st = await core.call('roads_get', {});
+          renderRoads(st);
+          if (st && st.reloadRequired) roadsBox.open = true;
+        } catch {
+          /* Non-Electron hosts (Tauri / Android) do not implement roads_get */
         }
       })();
     }

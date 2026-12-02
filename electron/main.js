@@ -25,8 +25,39 @@ function getFramegenConfigPath() {
   return path.join(getTerraDataDir(), 'framegen.json');
 }
 
+function getRoadPatchConfigPath() {
+  return path.join(getTerraDataDir(), 'road-patch.json');
+}
+
 function getLsfgTomlPath() {
   return path.join(getTerraDataDir(), 'lsfg-vk.toml');
+}
+
+function normalizeRoadPatchConfig(raw) {
+  const cfg = raw && typeof raw === 'object' ? raw : {};
+  return {
+    enabled: Boolean(cfg.enabled),
+    skipAsphaltRouteRoad: Boolean(cfg.skipAsphaltRouteRoad),
+  };
+}
+
+function readRoadPatchConfig() {
+  const cfgPath = getRoadPatchConfigPath();
+  try {
+    if (fs.existsSync(cfgPath)) {
+      const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+      return normalizeRoadPatchConfig(parsed);
+    }
+  } catch (e) {
+    console.warn('[electron] Failed to read road-patch.json:', e && e.message ? e.message : e);
+  }
+  return normalizeRoadPatchConfig({});
+}
+
+function writeRoadPatchConfig(cfg) {
+  const dataDir = getTerraDataDir();
+  fs.mkdirSync(dataDir, { recursive: true });
+  fs.writeFileSync(getRoadPatchConfigPath(), JSON.stringify(cfg, null, 2) + '\n', 'utf8');
 }
 
 function detectDefaultDllPath() {
@@ -724,6 +755,51 @@ ipcMain.handle('tauri-invoke', async (event, payload) => {
     relaunchWithEnv(nextActive);
     return { relaunching: true };
   }
+  if (cmd === 'roads_get') {
+    return getRoadPatchStatus();
+  }
+  if (cmd === 'roads_set') {
+    const prev = readRoadPatchConfig();
+    const next = normalizeRoadPatchConfig({
+      enabled: args && args.enabled !== undefined ? args.enabled : prev.enabled,
+      skipAsphaltRouteRoad: args && args.skipAsphaltRouteRoad !== undefined
+        ? args.skipAsphaltRouteRoad
+        : prev.skipAsphaltRouteRoad
+    });
+    try {
+      writeRoadPatchConfig(next);
+    } catch (e) {
+      return { __error: e && e.message ? e.message : String(e) };
+    }
+    const changed = next.enabled !== prev.enabled || next.skipAsphaltRouteRoad !== prev.skipAsphaltRouteRoad;
+    if (changed && mainWindow && !mainWindow.isDestroyed()) {
+      const wc = mainWindow.webContents;
+      btapp.cacheBypassPending = true;
+      btapp.cacheBypassReloadStarted = false;
+      btapp.unmatchedChunks.clear();
+      await wc.session.clearCache().catch(() => {});
+      await wc.session.clearCodeCaches({}).catch(() => {});
+      if (next.enabled || btapp.attached) {
+        await btappEnsure(wc, { enableDebugger: false }).catch(() => {});
+      }
+      await syncChunkFetch(wc).catch(() => {});
+    }
+    return getRoadPatchStatus(next);
+  }
+  if (cmd === 'roads_reload') {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      const wc = mainWindow.webContents;
+      btapp.cacheBypassPending = true;
+      btapp.cacheBypassReloadStarted = false;
+      btapp.unmatchedChunks.clear();
+      await wc.session.clearCache().catch(() => {});
+      await wc.session.clearCodeCaches({}).catch(() => {});
+      await btappEnsure(wc, { enableDebugger: false }).catch(() => {});
+      await syncChunkFetch(wc).catch(() => {});
+      wc.reloadIgnoringCache();
+    }
+    return getRoadPatchStatus();
+  }
   return sendRpc(cmd, args);
 });
 
@@ -746,47 +822,248 @@ ipcMain.handle('tauri-invoke', async (event, payload) => {
 // cannot attach (Chromium allows one debugger client per target).
 // ---------------------------------------------------------------------------
 const BT_APP_MARKER = /this\.riderController\.handleInput\(\s*\)/;
-const btapp = { attached: false, bpId: null, busy: false };
+const btapp = {
+  attached: false,
+  fetchEnabled: false,
+  networkEnabled: false,
+  cacheDisabled: false,
+  cacheBypassPending: false,
+  cacheBypassReloadStarted: false,
+  debuggerEnabled: false,
+  needsRescan: false,
+  bpId: null,
+  ensurePromise: null,
+  listenerBound: false,
+  checkedUrls: new Map(),
+  pendingScripts: [],
+  draining: false,
+  verifyTimer: null,
+  chunkPatcher: null,
+  chunkPatcherInit: false,
+  patchedChunks: new Map(),
+  unmatchedChunks: new Set(),
+  loadedRoadConfig: null,
+};
 
-// Returns { url, lineNumber, columnNumber } of the loaded game chunk containing
-// the marker, or null. Both coords are 0-based (CDP convention). The game chunk
-// is minified into very long single lines, so `columnNumber` is essential: a
-// line-only breakpoint lands on the line's FIRST statement (a setup declaration
-// that runs once), never on the per-call marker deep in the line.
-async function btappFindChunk(wc) {
-  let urls = [];
-  try {
-    urls = await wc.executeJavaScript(
-      `Array.from(performance.getEntriesByType('resource'), (e) => e.name)` +
-      `.filter((u) => u.includes('/_app/immutable/chunks/'))`,
-      false
-    );
-  } catch {
+function getChunkPatcher() {
+  if (btapp.chunkPatcherInit) return btapp.chunkPatcher;
+  btapp.chunkPatcherInit = true;
+  if (process.env.TERRA_NO_CHUNK_PATCH === '1') {
+    console.log('[electron] Biketerra chunk patching disabled via TERRA_NO_CHUNK_PATCH=1');
     return null;
   }
-  for (const u of urls || []) {
-    try {
-      const res = await net.fetch(u, { cache: 'no-cache' });
-      if (!res.ok) continue;
-      const src = await res.text();
+  btapp.chunkPatcher = loadChunkPatcher();
+  if (typeof btapp.chunkPatcher !== 'function') {
+    console.warn('[electron] chunk-patcher.js not found; ambient road chunk patching disabled');
+    btapp.chunkPatcher = null;
+  }
+  return btapp.chunkPatcher;
+}
+
+function getRoadPatchStatus(overrideCfg) {
+  const config = overrideCfg || readRoadPatchConfig();
+  const patcherAvailable = !!getChunkPatcher();
+  const applied = btapp.loadedRoadConfig || normalizeRoadPatchConfig({});
+  const reloadRequired = patcherAvailable && (
+    config.enabled !== applied.enabled ||
+    (config.enabled && config.skipAsphaltRouteRoad !== applied.skipAsphaltRouteRoad)
+  );
+  return {
+    supported: patcherAvailable || process.env.TERRA_NO_CHUNK_PATCH === '1',
+    envDisabled: process.env.TERRA_NO_CHUNK_PATCH === '1',
+    applied,
+    reloadRequired,
+    configPath: getRoadPatchConfigPath(),
+    config,
+  };
+}
+
+async function syncChunkFetch(wc) {
+  if (!wc || wc.isDestroyed() || !btapp.attached) return;
+  const cfg = readRoadPatchConfig();
+  const wantChunkPatch = cfg.enabled && !!getChunkPatcher();
+  if (wantChunkPatch && !btapp.fetchEnabled) {
+    await wc.debugger.sendCommand('Fetch.enable', {
+      patterns: [
+        { urlPattern: 'https://biketerra.com/_app/immutable/chunks/*.js', requestStage: 'Response' },
+        { urlPattern: 'https://www.biketerra.com/_app/immutable/chunks/*.js', requestStage: 'Response' },
+      ],
+    });
+    btapp.fetchEnabled = true;
+  } else if (!wantChunkPatch && btapp.fetchEnabled) {
+    await wc.debugger.sendCommand('Fetch.disable').catch(() => {});
+    btapp.fetchEnabled = false;
+  }
+
+  const wantCacheDisabled = !!btapp.cacheBypassPending;
+  if (wantCacheDisabled !== btapp.cacheDisabled) {
+    if (wantCacheDisabled && !btapp.networkEnabled) {
+      await wc.debugger.sendCommand('Network.enable');
+      btapp.networkEnabled = true;
+    }
+    if (btapp.networkEnabled) {
+      await wc.debugger.sendCommand('Network.setCacheDisabled', { cacheDisabled: wantCacheDisabled });
+      btapp.cacheDisabled = wantCacheDisabled;
+    }
+  }
+}
+
+async function handleChunkFetchPaused(wc, params) {
+  const { requestId, request, responseStatusCode } = params;
+  const url = request && request.url;
+  try {
+    const cfg = readRoadPatchConfig();
+    const patchBiketerraChunk = getChunkPatcher();
+    if (!cfg.enabled || !patchBiketerraChunk || !url || btapp.unmatchedChunks.has(url)) {
+      await wc.debugger.sendCommand('Fetch.continueResponse', { requestId });
+      return;
+    }
+    const cacheKey = `${cfg.skipAsphaltRouteRoad ? '1' : '0'}:${url}`;
+    const cached = btapp.patchedChunks.get(cacheKey);
+    if (cached) {
+      await wc.debugger.sendCommand('Fetch.fulfillRequest', {
+        requestId,
+        responseCode: 200,
+        responseHeaders: [
+          { name: 'Content-Type', value: 'application/javascript; charset=utf-8' },
+          { name: 'Cache-Control', value: 'no-store' },
+        ],
+        body: cached,
+      });
+      return;
+    }
+
+    let src = null;
+    if (responseStatusCode === 200) {
+      const res = await wc.debugger.sendCommand('Fetch.getResponseBody', { requestId });
+      if (res && typeof res.body === 'string') {
+        src = res.base64Encoded ? Buffer.from(res.body, 'base64').toString('utf8') : res.body;
+      }
+    } else if (responseStatusCode === 304) {
+      const res = await net.fetch(url, { cache: 'no-store' });
+      if (res.ok) src = await res.text();
+    }
+
+    if (src) {
+      const result = patchBiketerraChunk(src, url, {
+        skipAsphaltRouteRoad: cfg.skipAsphaltRouteRoad,
+      });
+      if (result) {
+        const chunkName = url.split('/').pop();
+        if (result.missed.length > 0) {
+          console.warn(
+            `[electron] chunk-patcher: ${chunkName} applied=[${result.applied.join(', ')}] missed=[${result.missed.join(', ')}]`
+          );
+        } else {
+          console.log(
+            `[electron] chunk-patcher: ${chunkName} applied=[${result.applied.join(', ')}] missed=[]`
+          );
+        }
+        if (result.applied.length > 0) {
+          const b64 = Buffer.from(result.code, 'utf8').toString('base64');
+          btapp.patchedChunks.set(cacheKey, b64);
+          await wc.debugger.sendCommand('Fetch.fulfillRequest', {
+            requestId,
+            responseCode: 200,
+            responseHeaders: [
+              { name: 'Content-Type', value: 'application/javascript; charset=utf-8' },
+              { name: 'Cache-Control', value: 'no-store' },
+            ],
+            body: b64,
+          });
+          return;
+        }
+      }
+    }
+
+    btapp.unmatchedChunks.add(url);
+    await wc.debugger.sendCommand('Fetch.continueResponse', { requestId });
+  } catch (e) {
+    console.warn('[electron] chunk-patcher error for', url, e && e.message ? e.message : e);
+    await wc.debugger.sendCommand('Fetch.continueResponse', { requestId }).catch(() => {});
+  }
+}
+
+async function btappApplyBreakpoint(wc, scriptId, url, hit) {
+  try {
+    if (btapp.bpId) {
+      await wc.debugger.sendCommand('Debugger.removeBreakpoint', { breakpointId: btapp.bpId }).catch(() => {});
+      btapp.bpId = null;
+    }
+    const set = await wc.debugger.sendCommand('Debugger.setBreakpoint', {
+      location: {
+        scriptId,
+        lineNumber: hit.lineNumber,
+        columnNumber: hit.columnNumber,
+      },
+      condition: 'window.btApp = this, false',
+    });
+    if (set && set.breakpointId) btapp.bpId = set.breakpointId;
+    console.log(
+      '[electron] auto-breakpoint set at ' +
+      url.split('/').pop() +
+      ':' + (hit.lineNumber + 1) + ':' + hit.columnNumber
+    );
+    btappVerify(wc);
+  } catch (e) {
+    console.warn('[electron] auto-breakpoint set failed:', e && e.message ? e.message : e);
+  }
+}
+
+async function btappDrainScripts(wc) {
+  if (btapp.draining) return;
+  btapp.draining = true;
+  try {
+    while (btapp.pendingScripts.length > 0) {
+      if (isQuitting || wc.isDestroyed() || !btapp.attached) break;
+      const item = btapp.pendingScripts.shift();
+      const { scriptId, url } = item;
+      if (!url || !url.includes('/_app/immutable/chunks/') || !url.endsWith('.js')) continue;
+
+      if (btapp.checkedUrls.has(url)) {
+        const cached = btapp.checkedUrls.get(url);
+        if (cached) {
+          await btappApplyBreakpoint(wc, scriptId, url, cached);
+        }
+        continue;
+      }
+
+      let src = null;
+      try {
+        const res = await wc.debugger.sendCommand('Debugger.getScriptSource', { scriptId });
+        src = res && res.scriptSource;
+      } catch {
+        /* script unloaded before inspection */
+      }
+      if (!src) continue;
+
       const m = src.match(BT_APP_MARKER);
-      if (!m) continue;
+      if (!m) {
+        btapp.checkedUrls.set(url, null);
+        continue;
+      }
+
       const lineNumber = src.slice(0, m.index).split('\n').length - 1;
       const lineStart = src.lastIndexOf('\n', m.index - 1) + 1;
       const columnNumber = m.index - lineStart;
-      return { url: u, lineNumber, columnNumber };
-    } catch {
-      /* chunk unreadable — try the next */
+      const hit = { lineNumber, columnNumber };
+      btapp.checkedUrls.set(url, hit);
+      await btappApplyBreakpoint(wc, scriptId, url, hit);
     }
+  } finally {
+    btapp.draining = false;
   }
-  return null;
 }
 
 // Wait for the condition to fire (next game tick) and confirm `window.btApp`.
-async function btappVerify(wc) {
-  for (let i = 0; i < 40; i++) {
-    if (isQuitting || wc.isDestroyed()) return;
-    await new Promise((r) => setTimeout(r, 500));
+function btappVerify(wc) {
+  if (btapp.verifyTimer) {
+    clearTimeout(btapp.verifyTimer);
+    btapp.verifyTimer = null;
+  }
+  let attempts = 0;
+  const poll = async () => {
+    btapp.verifyTimer = null;
     if (isQuitting || wc.isDestroyed()) return;
     let ok = false;
     try {
@@ -798,15 +1075,53 @@ async function btappVerify(wc) {
       console.log('[electron] auto-breakpoint OK: game published window.btApp itself');
       return;
     }
-  }
-  console.warn('[electron] auto-breakpoint: set, but window.btApp still not seen (game not ticking?)');
+    if (++attempts < 40) {
+      btapp.verifyTimer = setTimeout(poll, 500);
+    } else {
+      console.warn('[electron] auto-breakpoint: set, but window.btApp still not seen (game not ticking?)');
+    }
+  };
+  btapp.verifyTimer = setTimeout(poll, 500);
 }
 
-async function btappEnsure(wc) {
-  if (process.env.TERRA_NO_BT_BREAKPOINT === '1') return;
-  if (btapp.busy) return;
-  btapp.busy = true;
+async function btappEnsure(wc, opts = {}) {
+  while (btapp.ensurePromise) {
+    try { await btapp.ensurePromise; } catch {}
+  }
+  const p = btappEnsureInner(wc, opts);
+  btapp.ensurePromise = p;
   try {
+    return await p;
+  } finally {
+    if (btapp.ensurePromise === p) btapp.ensurePromise = null;
+  }
+}
+
+async function btappEnsureInner(wc, { enableDebugger = true } = {}) {
+  const wantBreakpoint = process.env.TERRA_NO_BT_BREAKPOINT !== '1';
+  const cfg = readRoadPatchConfig();
+  const wantChunkPatch = cfg.enabled && !!getChunkPatcher();
+  if (!wantBreakpoint && !wantChunkPatch) {
+    if (btapp.attached) {
+      await syncChunkFetch(wc).catch(() => {});
+    }
+    return;
+  }
+  try {
+    if (!btapp.listenerBound) {
+      btapp.listenerBound = true;
+      wc.debugger.on('message', (_event, method, params) => {
+        if (method === 'Fetch.requestPaused' && params && params.requestId) {
+          handleChunkFetchPaused(wc, params).catch(() => {});
+        } else if (method === 'Debugger.scriptParsed' && params && params.url && params.scriptId) {
+          if (wantBreakpoint && params.url.includes('/_app/immutable/chunks/') && params.url.endsWith('.js')) {
+            btapp.pendingScripts.push({ scriptId: params.scriptId, url: params.url });
+            btappDrainScripts(wc).catch(() => {});
+          }
+        }
+      });
+    }
+
     if (!btapp.attached) {
       try {
         await wc.debugger.attach('1.3');
@@ -815,45 +1130,24 @@ async function btappEnsure(wc) {
         return;
       }
       btapp.attached = true;
-      await wc.debugger.sendCommand('Debugger.enable');
     }
 
-    // The game chunk may load a few frames after finish-load; retry briefly.
-    let hit = null;
-    for (let i = 0; i < 15 && !hit; i++) {
-      hit = await btappFindChunk(wc);
-      if (!hit) await new Promise((r) => setTimeout(r, 400));
-    }
-    if (!hit) {
-      console.warn('[electron] auto-breakpoint: marker line not found in loaded chunks yet');
-      return;
-    }
+    await syncChunkFetch(wc);
 
-    try {
-      if (btapp.bpId) {
-        await wc.debugger.sendCommand('Debugger.removeBreakpoint', { breakpointId: btapp.bpId });
+    if (enableDebugger && wantBreakpoint) {
+      if (!btapp.debuggerEnabled) {
+        btapp.needsRescan = false;
+        await wc.debugger.sendCommand('Debugger.enable');
+        btapp.debuggerEnabled = true;
+      } else if (btapp.needsRescan && !btapp.bpId) {
+        btapp.needsRescan = false;
+        // Re-scan if attached across a full navigation without an active breakpoint.
+        await wc.debugger.sendCommand('Debugger.disable').catch(() => {});
+        await wc.debugger.sendCommand('Debugger.enable');
       }
-    } catch {
-      /* old id already gone */
     }
-
-    // NOTE: setBreakpointByUrl — NOT setBreakpoint (that one requires a scriptId).
-    // columnNumber is REQUIRED for minified single-line chunks: without it the
-    // breakpoint snaps to the line's first statement and never fires (verified).
-    const set = await wc.debugger.sendCommand('Debugger.setBreakpointByUrl', {
-      url: hit.url,
-      lineNumber: hit.lineNumber,
-      columnNumber: hit.columnNumber,
-      condition: 'window.btApp = this, false',
-    });
-    if (set && set.breakpointId) btapp.bpId = set.breakpointId;
-    console.log('[electron] auto-breakpoint set at ' + hit.url.split('/').pop() +
-      ':' + (hit.lineNumber + 1) + ':' + hit.columnNumber);
-    btappVerify(wc);
   } catch (e) {
     console.warn('[electron] auto-breakpoint error:', e && e.message ? e.message : e);
-  } finally {
-    btapp.busy = false;
   }
 }
 
@@ -953,7 +1247,14 @@ function createWindow() {
 
   mainWindow.setMenu(null);
 
-  // This app has no application menu, so wire the DevTools shortcut directly.
+  mainWindow.webContents.on('console-message', (ev, _level, legacyMsg) => {
+    const msg = (ev && typeof ev === 'object' && 'message' in ev) ? ev.message : legacyMsg;
+    if (typeof msg === 'string' && msg.includes('addon:zwift-ride')) {
+      console.log('[electron-addon]', msg);
+    }
+  });
+
+  // This app has no application menu, so wire the DevTools and cache-bypass reload shortcuts directly.
   mainWindow.webContents.on('before-input-event', (event, input) => {
     if (input.type !== 'keyDown') return;
     const isToggle = (input.control && input.shift &&
@@ -961,33 +1262,90 @@ function createWindow() {
     if (isToggle) {
       event.preventDefault();
       mainWindow.webContents.toggleDevTools({ mode: 'detach' });
+      return;
+    }
+    const isReload = input.code === 'F5' ||
+      ((input.control || input.meta) && (input.code === 'KeyR' || (input.key || '').toLowerCase() === 'r'));
+    if (isReload && (btapp.cacheBypassPending || getRoadPatchStatus().reloadRequired)) {
+      event.preventDefault();
+      Promise.resolve().then(async () => {
+        try {
+          const wc = mainWindow && !mainWindow.isDestroyed() ? mainWindow.webContents : null;
+          if (!wc) return;
+          btapp.cacheBypassPending = true;
+          btapp.cacheBypassReloadStarted = false;
+          btapp.unmatchedChunks.clear();
+          await wc.session.clearCache().catch(() => {});
+          await wc.session.clearCodeCaches({}).catch(() => {});
+          await btappEnsure(wc, { enableDebugger: false }).catch(() => {});
+          await syncChunkFetch(wc).catch(() => {});
+          if (!wc.isDestroyed()) wc.reloadIgnoringCache();
+        } catch {}
+      });
     }
   });
 
-  mainWindow.loadURL('https://biketerra.com');
-
-  // Auto-breakpoint: expose window.btApp without manual DevTools (see above).
+  // Auto-breakpoint + chunk-patcher via CDP (see above).
   mainWindow.webContents.debugger.on('detach', () => {
     btapp.attached = false;
+    btapp.fetchEnabled = false;
+    btapp.networkEnabled = false;
+    btapp.cacheDisabled = false;
+    btapp.debuggerEnabled = false;
     btapp.bpId = null;
+    btapp.pendingScripts = [];
+    if (btapp.verifyTimer) {
+      clearTimeout(btapp.verifyTimer);
+      btapp.verifyTimer = null;
+    }
     console.log('[electron] debugger client detached (DevTools opened?). Auto-breakpoint re-arms on next navigation.');
   });
   const arm = () => {
     if (!mainWindow.isDestroyed() && mainWindow.webContents.getURL().includes('biketerra.com')) {
-      btappEnsure(mainWindow.webContents).catch((e) => console.warn('[electron] auto-breakpoint:', e));
+      return btappEnsure(mainWindow.webContents, { enableDebugger: true })
+        .catch((e) => console.warn('[electron] auto-breakpoint:', e));
     }
+    return Promise.resolve();
+  };
+  const onFullNav = () => {
+    btapp.bpId = null;
+    btapp.needsRescan = btapp.debuggerEnabled;
+    btapp.pendingScripts = [];
+    if (btapp.cacheBypassPending) {
+      btapp.cacheBypassReloadStarted = true;
+    }
+    btapp.loadedRoadConfig = readRoadPatchConfig();
+    onNav();
+  };
+  const onDidFinishLoad = () => {
+    onNav().finally(() => {
+      if (btapp.cacheBypassPending && btapp.cacheBypassReloadStarted && mainWindow && !mainWindow.isDestroyed()) {
+        btapp.cacheBypassPending = false;
+        btapp.cacheBypassReloadStarted = false;
+        syncChunkFetch(mainWindow.webContents).catch(() => {});
+      }
+    });
   };
   const onNav = () => {
-    if (!mainWindow || mainWindow.isDestroyed()) return;
+    if (!mainWindow || mainWindow.isDestroyed()) return Promise.resolve();
     syncFramegenForUrl(mainWindow.webContents.getURL());
-    arm();
+    return arm();
   };
   // Full loads AND SPA navigations: the game chunk is lazy, and only loads
-  // once a user enters a ride. An in-flight scan loop re-reads the live chunk
-  // list, so it picks the chunk up whenever it appears.
-  mainWindow.webContents.on('did-navigate', onNav);
-  mainWindow.webContents.on('did-finish-load', onNav);
+  // once a user enters a ride. Debugger.scriptParsed catches it whenever it loads.
+  mainWindow.webContents.on('did-navigate', onFullNav);
+  mainWindow.webContents.on('did-finish-load', onDidFinishLoad);
   mainWindow.webContents.on('did-navigate-in-page', onNav);
+
+  btapp.loadedRoadConfig = readRoadPatchConfig();
+  // Arm CDP Fetch chunk-patcher before loading Biketerra so the initial chunks are covered.
+  btappEnsure(mainWindow.webContents, { enableDebugger: false })
+    .catch((e) => console.warn('[electron] chunk-patcher init:', e))
+    .finally(() => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.loadURL('https://biketerra.com');
+      }
+    });
 
   mainWindow.on('close', (event) => {
     if (mainWindow && !mainWindow.isDestroyed()) {
@@ -1053,6 +1411,23 @@ function gracefulShutdownRust({ dispatchPagehide = false } = {}) {
     }
   })();
   return shutdownPromise;
+}
+
+function loadChunkPatcher() {
+  const candidates = [
+    path.join(__dirname, '..', 'shim', 'chunk-patcher.js'),
+    path.join(process.resourcesPath || '', 'shim', 'chunk-patcher.js')
+  ];
+  for (const p of candidates) {
+    try {
+      if (p && fs.existsSync(p)) {
+        return require(p).patchBiketerraChunk;
+      }
+    } catch (e) {
+      console.warn('[electron] Failed to load chunk-patcher from', p, e && e.message ? e.message : e);
+    }
+  }
+  return null;
 }
 
 app.whenReady().then(() => {

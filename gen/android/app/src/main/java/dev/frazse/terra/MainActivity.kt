@@ -74,6 +74,8 @@ class MainActivity : TauriActivity() {
     private const val PREF_PIP_AUTO_ENTER = "pip_auto_enter"
     private const val PREF_PIP_HUD_MODE = "pip_hud_mode"
     private const val PREF_PIP_SHOW_BUTTON = "pip_show_button"
+    // Desktop-only for now: enhanced ambient road chunk patching adds significant CPU/RAM cost.
+    private const val ENABLE_AMBIENT_ROAD_PATCHER = false
 
     @Keep
     @JvmStatic
@@ -832,11 +834,11 @@ class MainActivity : TauriActivity() {
 
   private fun clearBtAppChunkCacheOnce(webView: WebView) {
     val prefs = getSharedPreferences("terra_prefs", MODE_PRIVATE)
-    if (!prefs.getBoolean("btapp_cache_cleared_v2", false)) {
+    if (!prefs.getBoolean("btapp_cache_cleared_v3", false)) {
       try {
         webView.clearCache(true)
-        prefs.edit().putBoolean("btapp_cache_cleared_v2", true).apply()
-        android.util.Log.i("Terra", "Cleared WebView cache for window.btApp chunk hook")
+        prefs.edit().putBoolean("btapp_cache_cleared_v3", true).apply()
+        android.util.Log.i("Terra", "Cleared WebView cache for chunk hooks")
       } catch (_: Exception) {}
     }
   }
@@ -997,17 +999,48 @@ class MainActivity : TauriActivity() {
     }
 
     val src = String(rawBytes, Charsets.UTF_8)
-    if (!btAppMarker.containsMatchIn(src)) {
+    var out = src
+    var changed = false
+    val chunkName = path.substringAfterLast('/')
+
+    if (btAppMarker.containsMatchIn(out)) {
+      out = btAppMarker.replace(out) { m ->
+        "(typeof window!==\"undefined\"&&(window.btApp=this),${m.value})"
+      }
+      changed = true
+      android.util.Log.i("Terra", "Injected window.btApp hook into $chunkName")
+    }
+
+    val ambientRes = if (ENABLE_AMBIENT_ROAD_PATCHER) {
+      BiketerraChunkPatcher.patch(out)
+    } else {
+      null
+    }
+    if (ambientRes != null) {
+      if (ambientRes.missed.isNotEmpty()) {
+        android.util.Log.w(
+          "Terra",
+          "chunk-patcher: $chunkName applied=${ambientRes.applied} missed=${ambientRes.missed}"
+        )
+      } else {
+        android.util.Log.i(
+          "Terra",
+          "chunk-patcher: $chunkName applied=${ambientRes.applied} missed=[]"
+        )
+      }
+      if (ambientRes.applied.isNotEmpty()) {
+        out = ambientRes.code
+        changed = true
+      }
+    }
+
+    if (!changed) {
       unmatchedChunks.add(urlStr)
       return jsChunkResponse(rawBytes, request, cacheControl = "public, max-age=31536000, immutable")
     }
 
-    val patched = btAppMarker.replace(src) { m ->
-      "(typeof window!==\"undefined\"&&(window.btApp=this),${m.value})"
-    }
-    val patchedBytes = patched.toByteArray(Charsets.UTF_8)
+    val patchedBytes = out.toByteArray(Charsets.UTF_8)
     patchedChunks[urlStr] = patchedBytes
-    android.util.Log.i("Terra", "Injected window.btApp hook into ${path.substringAfterLast('/')}")
     return jsChunkResponse(patchedBytes, request, cacheControl = "no-store")
   }
 
