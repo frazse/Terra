@@ -822,6 +822,16 @@ ipcMain.handle('tauri-invoke', async (event, payload) => {
 // cannot attach (Chromium allows one debugger client per target).
 // ---------------------------------------------------------------------------
 const BT_APP_MARKER = /this\.riderController\.handleInput\(\s*\)/;
+// Biketerra game JS bundles. Old SvelteKit layout: /_app/immutable/chunks/<x>.js;
+// since the Dec 2026 re-bundle: flat /_app/<name>.<hash>.js (e.g.
+// /_app/3d-scene-scene-controller.f546d3decd.js). Accept both.
+function isBtChunkUrl(url) {
+  if (!url) return false;
+  let u;
+  try { u = new URL(url); } catch { return false; }
+  if (u.hostname !== 'biketerra.com' && u.hostname !== 'www.biketerra.com') return false;
+  return u.pathname.startsWith('/_app/') && u.pathname.endsWith('.js');
+}
 const btapp = {
   attached: false,
   fetchEnabled: false,
@@ -885,8 +895,8 @@ async function syncChunkFetch(wc) {
   if (wantChunkPatch && !btapp.fetchEnabled) {
     await wc.debugger.sendCommand('Fetch.enable', {
       patterns: [
-        { urlPattern: 'https://biketerra.com/_app/immutable/chunks/*.js', requestStage: 'Response' },
-        { urlPattern: 'https://www.biketerra.com/_app/immutable/chunks/*.js', requestStage: 'Response' },
+        { urlPattern: 'https://biketerra.com/_app/*.js', requestStage: 'Response' },
+        { urlPattern: 'https://www.biketerra.com/_app/*.js', requestStage: 'Response' },
       ],
     });
     btapp.fetchEnabled = true;
@@ -1018,7 +1028,7 @@ async function btappDrainScripts(wc) {
       if (isQuitting || wc.isDestroyed() || !btapp.attached) break;
       const item = btapp.pendingScripts.shift();
       const { scriptId, url } = item;
-      if (!url || !url.includes('/_app/immutable/chunks/') || !url.endsWith('.js')) continue;
+      if (!isBtChunkUrl(url)) continue;
 
       if (btapp.checkedUrls.has(url)) {
         const cached = btapp.checkedUrls.get(url);
@@ -1114,7 +1124,7 @@ async function btappEnsureInner(wc, { enableDebugger = true } = {}) {
         if (method === 'Fetch.requestPaused' && params && params.requestId) {
           handleChunkFetchPaused(wc, params).catch(() => {});
         } else if (method === 'Debugger.scriptParsed' && params && params.url && params.scriptId) {
-          if (wantBreakpoint && params.url.includes('/_app/immutable/chunks/') && params.url.endsWith('.js')) {
+          if (wantBreakpoint && isBtChunkUrl(params.url)) {
             btapp.pendingScripts.push({ scriptId: params.scriptId, url: params.url });
             btappDrainScripts(wc).catch(() => {});
           }

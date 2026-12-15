@@ -967,7 +967,8 @@ class MainActivity : TauriActivity() {
     val host = uri.host?.lowercase() ?: return null
     if (host != "biketerra.com" && host != "www.biketerra.com") return null
     val path = uri.path ?: return null
-    if (!path.startsWith("/_app/immutable/chunks/") || !path.endsWith(".js")) return null
+    // Old layout: /_app/immutable/chunks/<x>.js; since the Dec 2026 re-bundle: /_app/<name>.<hash>.js
+    if (!path.startsWith("/_app/") || !path.endsWith(".js")) return null
 
     val urlStr = uri.toString()
     patchedChunks[urlStr]?.let { bytes ->
